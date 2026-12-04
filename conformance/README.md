@@ -11,7 +11,9 @@ them. The format is language-neutral and versioned (`fixtures/manifest.json`, `f
 | `fixtures/` | Generated. Never edit by hand, except `differences.json`. |
 | `fixtures/cases/` | The scenarios with PHP's result of each step in `php`. |
 | `fixtures/differences.json` | Hand-maintained: every place both ports deliberately differ from PHP, with the reason. |
-| `fixtures/verifier.json` | Known-answer vectors for the shared HMAC verifier. This is our design, computed by an independent PHP implementation, not mews/captcha behaviour. |
+| `fixtures/verifier.json` | Known-answer vectors from an independent PHP implementation of the ports’ HMAC verifier. Every vector has raw `input_hex`. Invalid UTF-8 omits the JSON `input` string. Both invalid UTF-8 and a literal U+FFFD normalize to `null` and fail. |
+| `fixtures/gd_filters.json` | Row-major RGB triplets for the source and each Intervention GD result. Each operation starts from the same source. Only resize changes the dimensions. |
+| `fixtures/gd_glyphs.json` | The inclusive bounds (left, top, right, bottom) of dark pixels on white for fixed text and rotation on Intervention’s GD driver. A pixel counts when red is below 128. |
 | `samples/` | Random sample images from PHP, for looking at. Not checked. Refresh with `CAPTCHA_SAMPLES=1 conformance/generate.sh`. |
 
 ## Regenerate
@@ -32,3 +34,12 @@ second run gives identical files; CI checks that.
 3. If the ports deliberately differ, add an entry to `fixtures/differences.json` and a row to the
    plan's "Intended differences".
 4. Tell the Go port's session about new cases or format changes.
+
+## Refresh Rust golden images
+
+```sh
+CAPTCHA_UPDATE_GOLDEN=1 cargo test -p laravel-rust-captcha seeded_profile_images
+```
+
+Each of the five shipped profiles and the example app’s `contact` profile has a fixed answer and seed.
+The test compares decoded RGBA pixels.

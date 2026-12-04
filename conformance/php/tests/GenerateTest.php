@@ -8,6 +8,7 @@ use Composer\InstalledVersions;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Validator;
+use Intervention\Image\ImageManager;
 use Mews\Captcha\Captcha;
 use Mews\Captcha\CaptchaServiceProvider;
 use Mews\Captcha\Facades\Captcha as CaptchaFacade;
@@ -358,6 +359,96 @@ final class GenerateTest extends TestCase
         $this->write('verifier.json', Verifier::vectors());
     }
 
+    public function test_gd_filters(): void
+    {
+        $manager = new ImageManager(\Intervention\Image\Drivers\Gd\Driver::class);
+        $width = 4;
+        $height = 3;
+        // Row-major RGB, with mid-tones, high-contrast edges, and different values in each channel.
+        $pixels = [
+            [0, 41, 254], [128, 190, 18], [63, 117, 207], [245, 212, 110],
+            [224, 18, 79], [54, 255, 155], [190, 90, 0], [130, 179, 240],
+            [67, 151, 110], [238, 65, 77], [0, 32, 127], [114, 132, 254],
+        ];
+        $operations = [
+            ['operation' => 'contrast', 'level' => -100],
+            ['operation' => 'contrast', 'level' => -8],
+            ['operation' => 'contrast', 'level' => 10],
+            ['operation' => 'contrast', 'level' => 100],
+            ['operation' => 'sharpen', 'level' => 6],
+            ['operation' => 'sharpen', 'level' => 10],
+            ['operation' => 'sharpen', 'level' => 18],
+            ['operation' => 'blur', 'level' => 1],
+            ['operation' => 'blur', 'level' => 2],
+            ['operation' => 'blur', 'level' => 3],
+            ['operation' => 'invert'],
+            ['operation' => 'resize', 'width' => 3, 'height' => 2],
+            ['operation' => 'resize', 'width' => 7, 'height' => 5],
+        ];
+        foreach ($operations as &$case) {
+            $image = $manager->createImage($width, $height);
+            $native = $image->core()->frame(0)->native();
+            foreach ($pixels as $i => [$r, $g, $b]) {
+                imagesetpixel($native, $i % $width, intdiv($i, $width), imagecolorallocate($native, $r, $g, $b));
+            }
+            match ($case['operation']) {
+                'contrast' => $image->contrast($case['level']),
+                'sharpen' => $image->sharpen($case['level']),
+                'blur' => $image->blur($case['level']),
+                'invert' => $image->invert(),
+                'resize' => $image->resize($case['width'], $case['height']),
+            };
+            $case['pixels'] = self::pixels($image->core()->frame(0)->native());
+        }
+        unset($case);
+        $this->write('gd_filters.json', ['input' => compact('width', 'height', 'pixels'), 'cases' => $operations]);
+    }
+
+    private static function pixels(\GdImage $image): array
+    {
+        $pixels = [];
+        for ($y = 0; $y < imagesy($image); $y++) {
+            for ($x = 0; $x < imagesx($image); $x++) {
+                $color = imagecolorat($image, $x, $y);
+                $pixels[] = [($color >> 16) & 255, ($color >> 8) & 255, $color & 255];
+            }
+        }
+
+        return $pixels;
+    }
+
+    public function test_gd_glyphs(): void
+    {
+        $manager = new ImageManager(\Intervention\Image\Drivers\Gd\Driver::class);
+        $fontFile = 'ABeeZee_regular.ttf';
+        $fontPath = self::ROOT.'/php/vendor/mews/captcha/assets/fonts/'.$fontFile;
+        $width = 100;
+        $height = 100;
+        $left = 44;
+        $top = 40;
+        $size = 32;
+        $cases = [];
+        foreach (['T', 'g', 'A7', '+'] as $text) {
+            foreach ([0, 28, -28] as $angle) {
+                $image = $manager->createImage($width, $height)->fill('#ffffff');
+                $image->text($text, $left, $top, function ($font) use ($fontPath, $size, $angle) {
+                    $font->file($fontPath)->size($size)->color('#000000')->angle($angle)->align('left', 'top');
+                });
+                $bounds = [$width, $height, 0, 0];
+                foreach (self::pixels($image->core()->frame(0)->native()) as $i => [$r]) {
+                    if ($r < 128) {
+                        $x = $i % $width;
+                        $y = intdiv($i, $width);
+                        $bounds = [min($bounds[0], $x), min($bounds[1], $y), max($bounds[2], $x), max($bounds[3], $y)];
+                    }
+                }
+                $this->assertLessThanOrEqual($bounds[2], $bounds[0]);
+                $cases[] = compact('text', 'angle', 'bounds');
+            }
+        }
+        $this->write('gd_glyphs.json', compact('fontFile', 'width', 'height', 'left', 'top', 'size', 'cases'));
+    }
+
     public function test_samples(): void
     {
         if (! getenv('CAPTCHA_SAMPLES')) {
@@ -398,6 +489,8 @@ final class GenerateTest extends TestCase
                 'helpers.json' => 'captcha_src pattern and captcha_img output.',
                 'messages.json' => 'Validation messages.',
                 'verifier.json' => 'Known-answer vectors for the shared HMAC verifier (our design, not PHP behaviour).',
+                'gd_filters.json' => 'Row-major RGB pixels before and after each Intervention GD filter or resize.',
+                'gd_glyphs.json' => 'Intervention GD ink bounds at fixed font, size, position, and angles.',
                 'php_configs/*.json' => 'PHP config exports for from_php_json tests.',
                 'cases/*.json' => 'Scenarios from conformance/cases with the PHP result of each step in "php".',
                 'differences.json' => 'Hand-maintained: where the ports deliberately differ (not generated).',

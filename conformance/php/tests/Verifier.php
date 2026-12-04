@@ -24,10 +24,13 @@ final class Verifier
         return hash_hmac('sha256', self::LABEL, self::keyBytes($appKey), true);
     }
 
-    /** Null when the input is over the byte limit (always wrong). */
+    /** Null for oversized input, invalid UTF-8, or a replacement character. */
     public static function normalize(string $input, bool $sensitive): ?string
     {
         if (strlen($input) > self::MAX_INPUT_BYTES) {
+            return null;
+        }
+        if (str_contains($input, "\u{FFFD}") || ! mb_check_encoding($input, 'UTF-8')) {
             return null;
         }
         $trimmed = trim($input, " \t\n\x0C\r");
@@ -72,14 +75,18 @@ final class Verifier
             ['answer' => 'i̇', 'input' => 'İ', 'sensitive' => false, 'note' => 'U+0130 lowercases to i + U+0307'],
             ['answer' => 'İ', 'input' => 'i̇', 'sensitive' => true, 'note' => 'sensitive: no lowercasing'],
             ['answer' => 'ÉÉ', 'input' => 'éé', 'sensitive' => false, 'note' => 'a multi-character alphabet entry with non-ASCII letters'],
+            ['answer' => 'abc', 'input_hex' => '616263ff', 'sensitive' => false, 'note' => 'invalid UTF-8'],
+            ['answer' => 'abc', 'input' => "abc\u{FFFD}", 'sensitive' => false, 'note' => 'a literal U+FFFD'],
             ['answer' => '0', 'input' => '0', 'sensitive' => false],
         ];
         $vectors = [];
         foreach ($inputs as $case) {
             $answer = self::normalize($case['answer'], $case['sensitive']);
-            $input = self::normalize($case['input'], $case['sensitive']);
+            $raw = $case['input'] ?? hex2bin($case['input_hex']);
+            $input = self::normalize($raw, $case['sensitive']);
             $expected = self::verifier($key, $id, 'default', $answer);
             $vectors[] = $case + [
+                'input_hex' => bin2hex($raw),
                 'app_key' => $key,
                 'id' => $id,
                 'profile' => 'default',

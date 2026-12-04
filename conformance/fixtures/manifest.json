@@ -22,6 +22,8 @@
         "helpers.json": "captcha_src pattern and captcha_img output.",
         "messages.json": "Validation messages.",
         "verifier.json": "Known-answer vectors for the shared HMAC verifier (our design, not PHP behaviour).",
+        "gd_filters.json": "Row-major RGB pixels before and after each Intervention GD filter or resize.",
+        "gd_glyphs.json": "Intervention GD ink bounds at fixed font, size, position, and angles.",
         "php_configs/*.json": "PHP config exports for from_php_json tests.",
         "cases/*.json": "Scenarios from conformance/cases with the PHP result of each step in \"php\".",
         "differences.json": "Hand-maintained: where the ports deliberately differ (not generated)."
