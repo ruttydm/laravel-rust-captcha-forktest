@@ -16,9 +16,10 @@ authors.workspace = true
 default = ["minijinja", "bundled-assets"]
 ## Embeds the PHP package's 6 fonts and 12 backgrounds (about 1.3 MB) with their licences.
 bundled-assets = []
-## Checks database cache configuration when the application already enables a Laravel database driver.
+## Guards against cache replica reads (laravel/rust-framework#847).
+## The application must already enable a database driver (laravel/rust-framework#846).
 database = ["laravel-rust/database"]
-## Enables database cache configuration checks and Laravel's SQLite driver.
+## Enables the same checks and supplies Laravel's SQLite driver (laravel/rust-framework#846).
 database-sqlite = ["database", "laravel-rust/database-sqlite"]
 ## Registers `captcha_src`, `captcha_img` and `captcha_field` in the framework's MiniJinja engine.
 minijinja = ["laravel-rust/minijinja"]

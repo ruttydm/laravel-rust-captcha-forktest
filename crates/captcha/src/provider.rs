@@ -167,6 +167,8 @@ async fn check_stores(app: &Container, captcha: &CaptchaConfig) -> laravel::Resu
     Ok(())
 }
 
+/// Require writer reads because Laravel's database cache may use a replica for lookups.
+/// See [laravel/rust-framework#847](https://github.com/laravel/rust-framework/issues/847).
 #[cfg(feature = "database")]
 async fn check_database_store(
     app: &Container,

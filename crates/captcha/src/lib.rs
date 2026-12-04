@@ -24,8 +24,9 @@
 //!
 //! Enable `database` when the application already enables a database driver through `laravel-rust`.
 //! In production, the feature requires a writer-only cache connection and rejects the application's
-//! default SQLite connection. Enable `database-sqlite` to turn on these checks and Laravel's SQLite
-//! driver together.
+//! default SQLite connection. See [Laravel's database cache replica reads](https://github.com/laravel/rust-framework/issues/847).
+//! Enable `database-sqlite` to turn on these checks and Laravel's SQLite driver together. Laravel 0.2
+//! requires at least one driver when its database feature is enabled. See [Laravel's driverless database build](https://github.com/laravel/rust-framework/issues/846).
 
 mod assets;
 mod challenge;
