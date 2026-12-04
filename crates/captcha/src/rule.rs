@@ -1,6 +1,6 @@
 //! The validation rule. PHP: the `captcha` and `captcha_api:{key},{config}` rules.
 
-use laravel::validation::{Field, InputValue, RuleError, ValidationRule};
+use laravel::validation::{Field, InputValue, Rule, RuleError, ValidationRule};
 
 use crate::challenge::{Error, Verdict};
 use crate::manager::CaptchaManager;
@@ -74,6 +74,18 @@ impl Captcha {
         self.key_field = Some(field.into());
         self
     }
+
+    /// Overrides the validation message for this rule.
+    #[must_use]
+    pub fn message(self, message: impl Into<String>) -> Rule {
+        Rule::custom(self).message(message)
+    }
+}
+
+impl From<Captcha> for Rule {
+    fn from(captcha: Captcha) -> Self {
+        Self::custom(captcha)
+    }
 }
 
 fn text(value: Option<&InputValue>) -> Option<String> {
@@ -91,7 +103,8 @@ impl ValidationRule for Captcha {
             return Ok(());
         }
         let wrong = || field.reject("The :attribute is incorrect.");
-        let Some(answer) = text(field.value).filter(|answer| !answer.trim().is_empty()) else {
+        let Some(answer) = text(field.value).filter(|answer| crate::normalize(answer, true).as_deref() != Some(""))
+        else {
             return Err(wrong());
         };
         let request = field.request("captcha")?;

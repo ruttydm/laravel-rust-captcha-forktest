@@ -19,6 +19,13 @@
 //!         config.section_mut::<CaptchaConfig>().profile("contact", Profile::default().length(5u32).size(180, 54));
 //!     });
 //! ```
+//!
+//! # Database cache stores
+//!
+//! Enable `database` when the application already enables a database driver through `laravel-rust`.
+//! In production, the feature requires a writer-only cache connection and rejects the application's
+//! default SQLite connection. Enable `database-sqlite` to turn on these checks and Laravel's SQLite
+//! driver together.
 
 mod assets;
 mod challenge;

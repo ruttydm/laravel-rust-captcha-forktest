@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use laravel::rate_limit::{self, Limit};
 use laravel::session::Session;
+use laravel_cache::rate_limit::Bucket;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -147,10 +148,10 @@ impl CaptchaManager {
         if allowed { Ok(()) } else { Err(Error::TooManyImages) }
     }
 
-    fn answer(&self, profile: &Profile) -> Answer {
+    fn answer(&self, profile: &Profile) -> Result<Answer, Error> {
         let fixed = self.fixed_answer.lock().unwrap_or_else(PoisonError::into_inner).clone();
         match fixed {
-            Some(answer) => Answer::fixed(&answer),
+            Some(answer) => Ok(Answer::fixed(&answer)),
             None => Answer::generate(profile, self.config.characters_for(profile)),
         }
     }
@@ -170,7 +171,7 @@ impl CaptchaManager {
             .ok_or_else(|| Error::UnknownProfile(name.to_owned()))?;
         let profile = profile.clone();
         let drawn = answer.drawn.clone();
-        let seed = OsRng.try_next_u64().map_err(|e| Error::Render(e.to_string()))?;
+        let seed = OsRng.try_next_u64().map_err(|error| Error::Random(error.to_string()))?;
         laravel::task::spawn_blocking(move || {
             let _permit = permit;
             renderer.render(&RenderInput {
@@ -187,8 +188,12 @@ impl CaptchaManager {
 
     /// Stores a challenge for `answer` and returns its id.
     async fn store(&self, name: &str, profile: &Profile, mode: Mode, answer: &Answer) -> Result<String, Error> {
-        let id = challenge::new_id();
-        let normalized = verifier::normalize(&answer.expected, profile.sensitive).unwrap_or_default();
+        let id = challenge::new_id()?;
+        let normalized = verifier::normalize(&answer.expected, profile.sensitive)
+            .ok_or_else(|| Error::Render("the answer exceeds the verifier's input limit or contains U+FFFD".into()))?;
+        if normalized.is_empty() {
+            return Err(Error::Render("the answer is blank".into()));
+        }
         let lifetime = profile.lifetime();
         let record = Record {
             v: 1,
@@ -224,7 +229,7 @@ impl CaptchaManager {
     pub async fn image(&self, session: &Session, client: IpAddr, name: &str) -> Result<IssuedImage, Error> {
         let profile = self.profile(name)?;
         self.admit(client).await?;
-        let answer = self.answer(profile);
+        let answer = self.answer(profile)?;
         let image = self.render(name, profile, &answer).await?;
         let id = self.store(name, profile, Mode::Session, &answer).await?;
         self.make_current(session, name, profile, &id).await?;
@@ -240,7 +245,7 @@ impl CaptchaManager {
     pub async fn issue(&self, client: IpAddr, name: &str) -> Result<Challenge, Error> {
         let profile = self.profile(name)?;
         self.admit(client).await?;
-        let answer = self.answer(profile);
+        let answer = self.answer(profile)?;
         let image = self.render(name, profile, &answer).await?;
         let key = self.store(name, profile, Mode::Keyed, &answer).await?;
         Ok(Challenge {
@@ -250,27 +255,11 @@ impl CaptchaManager {
         })
     }
 
-    async fn throttled(&self, client: IpAddr, name: &str) -> Result<bool, Error> {
-        let key = format!("captcha:fail:{name}:{client}");
-        let limit = Self::limit(self.config.failure_limit_per_minute);
-        self.store
-            .with(move || async move { Ok(rate_limit::check(&key, limit).await?.is_err()) })
-            .await
-    }
-
-    async fn count_failure(&self, client: IpAddr, name: &str) -> Result<(), Error> {
-        let key = format!("captcha:fail:{name}:{client}");
-        let limit = Self::limit(self.config.failure_limit_per_minute);
-        self.store
-            .with(move || async move { rate_limit::hit(&key, limit).await })
-            .await
-    }
-
     /// Checks an answer against the session's current challenge for `profile`. PHP: `captcha_check($value)`
     /// and `Captcha::check($value)`, which had no profile.
     ///
-    /// A correct answer consumes the challenge. So does a wrong one when the profile allows one attempt, as
-    /// in PHP. Works when the captcha is disabled too, as PHP's helper does; only the rules pass then.
+    /// A correct answer consumes the challenge. A wrong answer spends one attempt. As in PHP, direct
+    /// checks still run with captcha disabled.
     ///
     /// # Errors
     ///
@@ -286,16 +275,9 @@ impl CaptchaManager {
             session.forget(&marker(name));
             return Ok(Verdict::Missing);
         }
-        let verdict = self.consume(client, &id, Mode::Session, name, value).await?;
-        match verdict {
-            Verdict::Wrong {
-                remaining: Some(_) | None,
-            }
-            | Verdict::Throttled => {}
-            _ => {
-                session.forget(&marker(name));
-                self.store.clear_current(&session_id, name, &id).await?;
-            }
+        let verdict = self.consume(client, &id, Some(&session_id), name, value).await?;
+        if !matches!(verdict, Verdict::Wrong { .. } | Verdict::Throttled) {
+            session.forget(&marker(name));
         }
         Ok(verdict)
     }
@@ -310,21 +292,24 @@ impl CaptchaManager {
         if !challenge::is_id(key) {
             return Ok(Verdict::Missing);
         }
-        self.consume(client, key, Mode::Keyed, name, value).await
+        self.consume(client, key, None, name, value).await
     }
 
-    async fn consume(&self, client: IpAddr, id: &str, mode: Mode, name: &str, value: &str) -> Result<Verdict, Error> {
-        if self.throttled(client, name).await? {
-            return Ok(Verdict::Throttled);
-        }
-        let verdict = self
-            .store
-            .consume(id, mode, name, self.keys.clone(), value.to_owned())
-            .await?;
-        if matches!(verdict, Verdict::Wrong { .. }) {
-            self.count_failure(client, name).await?;
-        }
-        Ok(verdict)
+    async fn consume(
+        &self,
+        client: IpAddr,
+        id: &str,
+        session_id: Option<&str>,
+        name: &str,
+        value: &str,
+    ) -> Result<Verdict, Error> {
+        let failures = Bucket::new(
+            &format!("captcha:fail:{name}:{client}"),
+            Self::limit(self.config.failure_limit_per_minute),
+        );
+        self.store
+            .consume(id, session_id, name, self.keys.clone(), value.to_owned(), failures)
+            .await
     }
 
     /// In debug mode, a check that finds no challenge for its profile but one for another logs a warning, so a

@@ -382,6 +382,11 @@ fn validate_characters(characters: &Characters, what: &str) -> Result<(), Config
     if units.is_empty() || units.len() > 256 {
         return Err(ConfigError(format!("{what} must have 1 to 256 entries")));
     }
+    if units.iter().any(|unit| unit.contains('\u{fffd}')) {
+        return Err(ConfigError(format!(
+            "{what} must not contain the UTF-8 replacement character U+FFFD"
+        )));
+    }
     if units.iter().any(|unit| unit.is_empty() || unit.len() > 16) {
         return Err(ConfigError(format!(
             "{what} must not have empty entries or entries over 16 bytes"
@@ -487,7 +492,9 @@ pub struct CaptchaConfig {
     #[env("CAPTCHA_DISABLE", default = false)]
     pub disable: bool,
     /// The cache store that holds challenges (`CAPTCHA_STORE`); the default store when unset. It must be
-    /// shared between processes in production.
+    /// shared between processes in production. For database stores, use a writer-only connection.
+    /// Enable the crate's `database` feature to validate this at boot. SQLite needs its own file
+    /// separate from the application's database.
     #[env("CAPTCHA_STORE")]
     pub store: Option<String>,
     /// The URL prefix of both routes (`CAPTCHA_PATH`, default `captcha`).
@@ -566,6 +573,11 @@ impl CaptchaConfig {
                 return Err(ConfigError(format!(
                     "captcha profile `{name}`: names use letters, digits, `-` and `_`"
                 )));
+            }
+            if u32::try_from(name.len()).is_err() {
+                return Err(ConfigError(
+                    "a captcha profile name is too long for the verifier".into(),
+                ));
             }
             profile.validate(name)?;
         }

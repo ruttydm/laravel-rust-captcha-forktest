@@ -48,11 +48,9 @@ pub const BUNDLED_BACKGROUNDS: &[(&str, &[u8])] = bundled!("backgrounds":
     "01.png", "02.png", "03.png", "04.png", "05.png", "06.png", "07.png", "08.png", "09.png", "10.png", "11.png", "12.png",
 );
 
-fn files(
-    source: &Assets,
-    what: &str,
-    bundled: fn() -> Result<Vec<(String, Vec<u8>)>, ConfigError>,
-) -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
+type AssetFiles = Result<Vec<(String, Vec<u8>)>, ConfigError>;
+
+fn files(source: &Assets, what: &str, bundled: fn() -> AssetFiles) -> AssetFiles {
     let read = |path: &Path| -> Result<(String, Vec<u8>), ConfigError> {
         let size = std::fs::metadata(path)
             .map_err(|e| ConfigError(format!("captcha {what} `{}`: {e}", path.display())))?
@@ -81,7 +79,7 @@ fn files(
 }
 
 #[cfg(feature = "bundled-assets")]
-fn bundled_fonts() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
+fn bundled_fonts() -> AssetFiles {
     Ok(BUNDLED_FONTS
         .iter()
         .map(|(name, bytes)| ((*name).to_owned(), bytes.to_vec()))
@@ -89,7 +87,7 @@ fn bundled_fonts() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
 }
 
 #[cfg(feature = "bundled-assets")]
-fn bundled_backgrounds() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
+fn bundled_backgrounds() -> AssetFiles {
     Ok(BUNDLED_BACKGROUNDS
         .iter()
         .map(|(name, bytes)| ((*name).to_owned(), bytes.to_vec()))
@@ -97,14 +95,14 @@ fn bundled_backgrounds() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
 }
 
 #[cfg(not(feature = "bundled-assets"))]
-fn bundled_fonts() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
+fn bundled_fonts() -> AssetFiles {
     Err(ConfigError(
         "the captcha has no fonts: enable the `bundled-assets` feature or set `fonts`".into(),
     ))
 }
 
 #[cfg(not(feature = "bundled-assets"))]
-fn bundled_backgrounds() -> Result<Vec<(String, Vec<u8>)>, ConfigError> {
+fn bundled_backgrounds() -> AssetFiles {
     Ok(Vec::new())
 }
 

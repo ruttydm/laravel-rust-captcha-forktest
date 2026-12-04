@@ -2,18 +2,30 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::TryRngCore;
 use rand::rngs::OsRng;
-use rand::{Rng, TryRngCore};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Characters, Profile};
 
 /// A fresh challenge id: 128 random bits from the OS, as 22 URL-safe base64 characters.
-#[must_use]
-pub fn new_id() -> String {
+pub(crate) fn new_id() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
-    OsRng.try_fill_bytes(&mut bytes).expect("the OS random generator works");
-    URL_SAFE_NO_PAD.encode(bytes)
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|error| Error::Random(error.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn random_below(upper: u32) -> Result<u32, Error> {
+    // Drop the incomplete final range so every result is equally likely.
+    let cutoff = u32::MAX - u32::MAX % upper;
+    loop {
+        let value = OsRng.try_next_u32().map_err(|error| Error::Random(error.to_string()))?;
+        if value < cutoff {
+            return Ok(value % upper);
+        }
+    }
 }
 
 /// Whether a string has the shape of a challenge id, so malformed keys never reach the store.
@@ -55,33 +67,33 @@ impl Answer {
     ///
     /// PHP picks characters with `rand()` and lowercases them unless `sensitive`; math mode draws
     /// `x + y = ` with x from 10 to 30 and y from 1 to 9.
-    #[must_use]
-    pub fn generate(profile: &Profile, characters: &Characters) -> Self {
-        let mut rng = OsRng.unwrap_err();
+    pub(crate) fn generate(profile: &Profile, characters: &Characters) -> Result<Self, Error> {
         if profile.math {
-            let x: u32 = rng.random_range(10..=30);
-            let y: u32 = rng.random_range(1..=9);
+            let x = 10 + random_below(21)?;
+            let y = 1 + random_below(9)?;
             let text = format!("{x} + {y} = ");
-            return Self {
+            return Ok(Self {
                 drawn: text.chars().map(String::from).collect(),
                 expected: (x + y).to_string(),
-            };
+            });
         }
         let units = characters.units();
+        let alphabet_size = u32::try_from(units.len())
+            .map_err(|_| crate::config::ConfigError("the captcha alphabet is too large".into()))?;
         let drawn: Vec<String> = (0..profile.length)
             .map(|_| {
-                let unit = &units[rng.random_range(0..units.len())];
-                if profile.sensitive {
+                let unit = &units[random_below(alphabet_size)? as usize];
+                Ok(if profile.sensitive {
                     unit.clone()
                 } else {
                     unit.chars().flat_map(char::to_lowercase).collect()
-                }
+                })
             })
-            .collect();
-        Self {
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
             expected: drawn.concat(),
             drawn,
-        }
+        })
     }
 }
 
@@ -161,6 +173,9 @@ pub enum Error {
     /// All renderers are busy.
     #[error("the captcha renderer is busy, try again")]
     Busy,
+    /// The operating system could not supply randomness for a new challenge.
+    #[error("the captcha couldn't get randomness from the operating system: {0}")]
+    Random(String),
     /// Drawing failed.
     #[error("the captcha image couldn't be drawn: {0}")]
     Render(String),
@@ -172,7 +187,6 @@ pub enum Error {
 impl Error {
     /// The HTTP error for this failure: 404 for an unknown profile, 429 for too many images, 503 when busy
     /// or timed out, 500 otherwise.
-    #[must_use]
     pub fn into_http(self) -> laravel::Error {
         let status = match &self {
             Error::UnknownProfile(_) => 404,

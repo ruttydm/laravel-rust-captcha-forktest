@@ -6,6 +6,7 @@ use laravel::config::cache::StoreConfig;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::session::StartSession;
 
 use crate::config::CaptchaConfig;
@@ -80,8 +81,13 @@ impl ServiceProvider for CaptchaServiceProvider {
             app.routing().web(move |route| {
                 route
                     .get(&format!("/{path}/api/{{profile?}}"), crate::http::api)
-                    .without_middleware::<StartSession>();
-                route.get(&format!("/{path}/{{profile?}}"), crate::http::image);
+                    .without_middleware::<StartSession>()
+                    .without_middleware::<PreventRequestForgery>();
+                route
+                    .get(&format!("/{path}/{{profile?}}"), crate::http::image)
+                    .without_middleware::<StartSession>()
+                    .without_middleware::<PreventRequestForgery>()
+                    .middleware(crate::http::ImageSession);
             });
         }
 
@@ -93,40 +99,55 @@ impl ServiceProvider for CaptchaServiceProvider {
         let config = app.config();
         let captcha = config.section::<CaptchaConfig>();
         app.resolve::<CaptchaManager>().await?;
-        check_stores(config, captcha).map_err(|message| laravel::abort_with(500, message))
+        check_stores(app, captcha).await
     }
 }
 
 /// The challenge store must give one authority to every process: refuse stores that can't.
-fn check_stores(config: &Config, captcha: &CaptchaConfig) -> Result<(), String> {
+async fn check_stores(app: &Container, captcha: &CaptchaConfig) -> laravel::Result<()> {
+    let config = app.config();
     let name = captcha.store.as_deref().unwrap_or(&config.cache.default);
     let Some(store) = config.cache.stores.get(name) else {
-        return Err(format!("the captcha store `{name}` isn't a cache store"));
+        return Err(laravel::abort_with(
+            500,
+            format!("the captcha store `{name}` isn't a cache store"),
+        ));
     };
     let production = config.app.env.is_production();
     match store {
         StoreConfig::Discard => {
-            return Err(format!(
-                "the captcha store `{name}` is `discard`, which keeps nothing: every check would fail"
+            return Err(laravel::abort_with(
+                500,
+                format!("the captcha store `{name}` is `discard`, which keeps nothing: every check would fail"),
             ));
         }
         StoreConfig::Failover(_) => {
-            return Err(format!(
-                "the captcha store `{name}` is a failover store, which can answer from different stores per \
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "the captcha store `{name}` is a failover store, which can answer from different stores per \
                  operation; set CAPTCHA_STORE to one shared store"
+                ),
             ));
         }
         StoreConfig::Memory if production && !captcha.single_process => {
-            return Err(format!(
-                "the captcha store `{name}` keeps challenges in this process's memory; set CAPTCHA_STORE to a shared \
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "the captcha store `{name}` keeps challenges in this process's memory; set CAPTCHA_STORE to a shared \
                  store (redis, database), or CAPTCHA_SINGLE_PROCESS=true if the app runs as one process"
+                ),
             ));
         }
-        StoreConfig::Database(database) if production && database.connection.is_none() => {
+        #[cfg(feature = "database")]
+        StoreConfig::Database(database) if production => {
+            check_database_store(app, name, database).await?;
+        }
+        #[cfg(not(feature = "database"))]
+        StoreConfig::Database(_) if production => {
             tracing::warn!(
                 store = name,
-                "the captcha store uses the default database connection; on SQLite give it its own file, or a check \
-                 inside an open write transaction waits and fails closed"
+                "use a writer-only connection for the captcha store. Enable the captcha's `database` feature to check for replicas at boot"
             );
         }
         _ => {}
@@ -142,6 +163,37 @@ fn check_stores(config: &Config, captcha: &CaptchaConfig) -> Result<(), String> 
             "the captcha's image and failure limits use the default cache store, which is process-local; they are \
              per process"
         );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "database")]
+async fn check_database_store(
+    app: &Container,
+    store: &str,
+    settings: &laravel::config::cache::DatabaseStore,
+) -> laravel::Result<()> {
+    use laravel::db::{DatabaseManager, Driver};
+
+    let manager = app.resolve::<DatabaseManager>().await?;
+    let default = manager.default_connection_name();
+    let name = settings.connection.as_deref().unwrap_or(&default);
+    let config = manager.configuration(name)?;
+    if config.read.is_some() {
+        return Err(laravel::abort_with(
+            500,
+            format!(
+                "the captcha store `{store}` uses a database connection with read replicas. Use a writer-only connection for the captcha store, or Redis."
+            ),
+        ));
+    }
+    if name == default && manager.connection(name)?.driver() == Driver::Sqlite {
+        return Err(laravel::abort_with(
+            500,
+            format!(
+                "the captcha store `{store}` uses the application's SQLite connection. Give the captcha store a separate SQLite file, or use Redis."
+            ),
+        ));
     }
     Ok(())
 }
