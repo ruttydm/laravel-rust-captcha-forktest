@@ -25,21 +25,21 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-The background images in assets/backgrounds come from mews/captcha under the same licence.
+The background images in crates/captcha/assets/backgrounds come from mews/captcha under the same licence.
 
 --------------------------------------------------------------------------------
-Fonts in assets/fonts, from mews/captcha. Each keeps its own licence; the licence texts are in
-assets/fonts/license.
+Fonts in crates/captcha/assets/fonts, from mews/captcha. Each keeps its own licence; the licence texts are in
+crates/captcha/assets/fonts/license.
 
 ABeeZee Regular: Copyright (c) 2011 by Anja Meiners, with Reserved Font Name 'ABeeZee'.
-  SIL Open Font License 1.1 (assets/fonts/license/OFL.txt)
+  SIL Open Font License 1.1 (crates/captcha/assets/fonts/license/OFL.txt)
 Asap Bold: Copyright (c) 2011 by Omnibus-Type (www.omnibus-type.com) with Reserved Font Name "Asap".
-  SIL Open Font License 1.1 (assets/fonts/license/OFL.txt)
+  SIL Open Font License 1.1 (crates/captcha/assets/fonts/license/OFL.txt)
 Khand Medium: Copyright (c) 2014 Indian Type Foundry.
-  SIL Open Font License 1.1 (assets/fonts/license/OFL.txt)
+  SIL Open Font License 1.1 (crates/captcha/assets/fonts/license/OFL.txt)
 Open Sans Regular: Digitized data copyright 2010-2011, Google Corporation.
-  Apache License 2.0 (assets/fonts/license/LICENSE-2.0.txt)
+  Apache License 2.0 (crates/captcha/assets/fonts/license/LICENSE-2.0.txt)
 Roboto Regular: Copyright 2011 Google Inc. All Rights Reserved.
-  Apache License 2.0 (assets/fonts/license/LICENSE-2.0.txt)
+  Apache License 2.0 (crates/captcha/assets/fonts/license/LICENSE-2.0.txt)
 Ubuntu Regular: Copyright 2011 Canonical Ltd.
-  Ubuntu Font Licence 1.0 (assets/fonts/license/ubuntu-font-licence-1.0.txt)
+  Ubuntu Font Licence 1.0 (crates/captcha/assets/fonts/license/ubuntu-font-licence-1.0.txt)
