@@ -183,3 +183,7 @@ impl Error {
         laravel::abort_with(status, self.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "answer_tests.rs"]
+mod answer_tests;

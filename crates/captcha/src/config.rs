@@ -551,6 +551,12 @@ impl CaptchaConfig {
         if self.throttle_per_minute == 0 || self.failure_limit_per_minute == 0 {
             return Err(ConfigError("the captcha's limits per minute must be positive".into()));
         }
+        if self.max_renders > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(ConfigError(format!(
+                "`captcha.max_renders` must be at most {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            )));
+        }
         if self.key_field.is_empty() {
             return Err(ConfigError("`captcha.key_field` must not be empty".into()));
         }
@@ -727,3 +733,7 @@ fn php_profile(name: &str, map: &serde_json::Map<String, Value>) -> Result<Profi
     }
     Ok(profile)
 }
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;

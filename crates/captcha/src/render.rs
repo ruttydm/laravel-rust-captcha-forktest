@@ -3,19 +3,15 @@
 //! PHP (mews/captcha on Intervention Image's GD driver) draws in this order: fill `bgColor`, or resize a
 //! random background and continue on it; `contrast`; each character with a random font, size
 //! (`height − 10` to `height`), colour and angle (±`angle`); `lines + 1` lines; `sharpen`; `invert`;
-//! `blur`. The filters follow GD's behaviour. The goal is images that look and behave like PHP's, not
-//! identical pixels.
+//! `blur`. Filter output is checked against the pinned PHP fixtures.
 
 use std::io::Cursor;
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::imageops::FilterType;
-use image::{ImageEncoder, Rgba, RgbaImage};
-use imageproc::drawing::{draw_polygon_mut, draw_text_mut};
-use imageproc::geometric_transformations::{Border, Interpolation, rotate};
-use imageproc::point::Point;
+use image::{GrayImage, ImageEncoder, Luma, Pixel, Rgba, RgbaImage};
+use imageproc::geometric_transformations::{Border, Interpolation, Projection, warp_into};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -78,12 +74,15 @@ pub fn draw(input: &RenderInput<'_>) -> Result<RgbaImage, String> {
     let profile = input.profile;
     let mut rng = ChaCha8Rng::seed_from_u64(input.seed);
     let (width, height) = (profile.width, profile.height);
+    if input.assets.fonts.is_empty() {
+        return Err("the captcha has no usable fonts".into());
+    }
     let colour = |s: &str| color::parse(s).map(Rgba).ok_or_else(|| format!("`{s}` isn't a colour"));
 
     // Background: PHP fills bgColor, then with bgImage continues on the resized background.
     let mut image = if profile.bg_image && !input.assets.backgrounds.is_empty() {
         let background = &input.assets.backgrounds[rng.random_range(0..input.assets.backgrounds.len())];
-        image::imageops::resize(background, width, height, FilterType::Triangle)
+        resize_background(background, width, height)
     } else {
         RgbaImage::from_pixel(width, height, colour(&profile.bg_color)?)
     };
@@ -92,17 +91,8 @@ pub fn draw(input: &RenderInput<'_>) -> Result<RgbaImage, String> {
         contrast(&mut image, profile.contrast);
     }
 
-    // Characters: x = textLeftPadding + i × (width − textLeftPadding) / n, y = marginTop or height / length.
-    // PHP divides by `length` even when the drawn text is longer (math); we divide by the drawn length.
-    let units = input.drawn.len().max(1) as f64;
-    let top = if profile.margin_top == 0 {
-        f64::from(height) / f64::from(profile.length.max(1))
-    } else {
-        f64::from(profile.margin_top)
-    };
     for (i, unit) in input.drawn.iter().enumerate() {
-        let left = f64::from(profile.text_left_padding)
-            + (i as f64 * f64::from(width.saturating_sub(profile.text_left_padding)) / units);
+        let (left, top) = text_position(profile, i, input.drawn.len());
         let font = &input.assets.fonts[rng.random_range(0..input.assets.fonts.len())];
         let size = rng.random_range(height.saturating_sub(10)..=height);
         let fill = if profile.font_colors.is_empty() {
@@ -113,16 +103,7 @@ pub fn draw(input: &RenderInput<'_>) -> Result<RgbaImage, String> {
         };
         let angle = rng.random_range(-i64::from(profile.angle)..=i64::from(profile.angle));
         #[allow(clippy::cast_possible_truncation)]
-        draw_unit(
-            &mut image,
-            unit,
-            font,
-            size,
-            fill,
-            angle as f32,
-            left as i32,
-            top as i32,
-        );
+        draw_unit(&mut image, unit, font, size, fill, angle as f32, left, top);
     }
 
     // lines + 1 lines, from (rand(0,w) + i × rand(0,h), rand(0,h)) to (rand(0,w), rand(0,h)).
@@ -134,9 +115,9 @@ pub fn draw(input: &RenderInput<'_>) -> Result<RgbaImage, String> {
         let y2 = rng.random_range(0..=height);
         thick_line(
             &mut image,
-            (x1 as f32, y1 as f32),
-            (x2 as f32, y2 as f32),
-            profile.line_width as f32,
+            (x1 as i32, y1 as i32),
+            (x2 as i32, y2 as i32),
+            profile.line_width,
             line,
         );
     }
@@ -145,15 +126,9 @@ pub fn draw(input: &RenderInput<'_>) -> Result<RgbaImage, String> {
         sharpen(&mut image, profile.sharpen);
     }
     if profile.invert {
-        for pixel in image.pixels_mut() {
-            for c in &mut pixel.0[..3] {
-                *c = 255 - *c;
-            }
-        }
+        invert(&mut image);
     }
-    for _ in 0..profile.blur {
-        convolve(&mut image, [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], 16.0);
-    }
+    blur(&mut image, profile.blur);
     Ok(image)
 }
 
@@ -192,76 +167,182 @@ pub fn encode(image: &RgbaImage, profile: &Profile) -> Result<Image, String> {
     }
 }
 
-/// The pixel scale for PHP's font size: Intervention passes `size × 0.76` points to GD, which renders at
-/// 96 dpi, so the em is `size × 0.76 × 96 / 72` pixels.
+fn text_position(profile: &Profile, index: usize, units: usize) -> (i32, i32) {
+    // Match PHP's truncation after division. A math expression can draw more units than length.
+    let padding = i64::from(profile.text_left_padding);
+    let remaining = i64::from(profile.width) - padding;
+    let units = units.max(1) as i64;
+    let left = (padding * units + index as i64 * remaining) / units;
+    let top = if profile.margin_top == 0 {
+        profile.height / profile.length.max(1)
+    } else {
+        profile.margin_top
+    };
+    (
+        i32::try_from(left).unwrap_or(i32::MAX),
+        i32::try_from(top).unwrap_or(i32::MAX),
+    )
+}
+
+/// Intervention passes `size × 0.76` points to GD, which renders at 96 dpi.
 fn scale(font: &FontArc, size: u32) -> PxScale {
     let em = size as f32 * 0.76 * 96.0 / 72.0;
     let units_per_em = font.units_per_em().unwrap_or(1000.0);
     PxScale::from(em * font.height_unscaled() / units_per_em)
 }
 
-/// Draws one unit with its top-left at (`x`, `y`), rotated by `angle` degrees about that point (PHP's
-/// left/top alignment).
 #[allow(clippy::too_many_arguments)]
 fn draw_unit(image: &mut RgbaImage, text: &str, font: &FontArc, size: u32, fill: Rgba<u8>, angle: f32, x: i32, y: i32) {
     let scale = scale(font, size);
     let scaled = font.as_scaled(scale);
-    let width: f32 = text.chars().map(|c| scaled.h_advance(scaled.glyph_id(c))).sum();
-    let height = scaled.height();
-    // A square layer around the pivot, large enough for any rotation.
-    let radius = (width.hypot(height).ceil() as i32 + 2).max(1);
-    let side = (radius * 2) as u32;
-    let mut layer = RgbaImage::new(side, side);
-    draw_text_mut(&mut layer, fill, radius, radius, scale, font, text);
-    if angle != 0.0 {
-        layer = rotate(
-            &layer,
-            (radius as f32, radius as f32),
-            angle.to_radians(),
-            Interpolation::Bilinear,
-            Border::Constant(Rgba([0, 0, 0, 0])),
-        );
+
+    // Left/top aligns the block at (x, y). The baseline sits one 'T' cap-height below that
+    // pivot, then turns clockwise about it before Intervention passes the baseline to GD.
+    let cap_height = scaled
+        .outline_glyph(scaled.glyph_id('T').with_scale(scale))
+        .map_or(0.0, |glyph| -glyph.px_bounds().min.y);
+    let theta = angle.to_radians();
+    let (sin, cos) = theta.sin_cos();
+    let baseline_x = (x as f32 - sin * cap_height).trunc();
+    let baseline_y = (y as f32 + cos * cap_height).trunc();
+
+    let mut pen = 0.0;
+    let mut previous = None;
+    for character in text.chars() {
+        let id = scaled.glyph_id(character);
+        if let Some(previous) = previous {
+            pen += scaled.kern(previous, id);
+        }
+        let glyph = id.with_scale_and_position(scale, point(pen, 0.0));
+        pen += scaled.h_advance(id);
+        previous = Some(id);
+        let Some(glyph) = scaled.outline_glyph(glyph) else {
+            continue;
+        };
+        let bounds = glyph.px_bounds();
+        let mut mask = GrayImage::new(bounds.width() as u32, bounds.height() as u32);
+        glyph.draw(|gx, gy, coverage| {
+            mask.put_pixel(gx, gy, Luma([(coverage.clamp(0.0, 1.0) * 255.0).round() as u8]));
+        });
+        let projection = Projection::translate(baseline_x, baseline_y)
+            * Projection::rotate(theta)
+            * Projection::translate(bounds.min.x, bounds.min.y);
+        paint_glyph(image, &mask, projection, fill);
     }
-    overlay(image, &layer, x - radius, y - radius);
 }
 
-fn overlay(image: &mut RgbaImage, layer: &RgbaImage, left: i32, top: i32) {
-    for (lx, ly, pixel) in layer.enumerate_pixels() {
-        let alpha = pixel.0[3];
-        if alpha == 0 {
-            continue;
-        }
-        let (x, y) = (left + lx as i32, top + ly as i32);
-        if x < 0 || y < 0 || x >= image.width() as i32 || y >= image.height() as i32 {
-            continue;
-        }
-        let target = image.get_pixel_mut(x as u32, y as u32);
-        let a = f32::from(alpha) / 255.0;
-        for c in 0..3 {
-            target.0[c] = (f32::from(pixel.0[c]) * a + f32::from(target.0[c]) * (1.0 - a)).round() as u8;
-        }
-    }
-}
-
-fn thick_line(image: &mut RgbaImage, from: (f32, f32), to: (f32, f32), width: f32, colour: Rgba<u8>) {
-    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let length = dx.hypot(dy);
-    let (nx, ny) = if length == 0.0 {
-        (0.5, 0.0)
-    } else {
-        (-dy / length * width / 2.0, dx / length * width / 2.0)
-    };
+fn paint_glyph(image: &mut RgbaImage, mask: &GrayImage, projection: Projection, fill: Rgba<u8>) {
+    // Crop the rotated mask to the canvas. Expand one pixel for the bilinear interpolation.
     let corners = [
-        Point::new((from.0 + nx).round() as i32, (from.1 + ny).round() as i32),
-        Point::new((to.0 + nx).round() as i32, (to.1 + ny).round() as i32),
-        Point::new((to.0 - nx).round() as i32, (to.1 - ny).round() as i32),
-        Point::new((from.0 - nx).round() as i32, (from.1 - ny).round() as i32),
-    ];
-    if corners[0] == corners[3] || corners[0] == corners[1] {
-        imageproc::drawing::draw_line_segment_mut(image, from, to, colour);
-    } else {
-        draw_polygon_mut(image, &corners, colour);
+        (-1.0, -1.0),
+        (mask.width() as f32, -1.0),
+        (-1.0, mask.height() as f32),
+        (mask.width() as f32, mask.height() as f32),
+    ]
+    .map(|corner| projection * corner);
+    let [x1, y1, x2, y2] = corners.iter().fold(
+        [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+        |[x1, y1, x2, y2], &(x, y)| [x1.min(x), y1.min(y), x2.max(x), y2.max(y)],
+    );
+    let (left, top) = (x1.floor().max(0.0) as u32, y1.floor().max(0.0) as u32);
+    let right = (x2.ceil() as u32).min(image.width());
+    let bottom = (y2.ceil() as u32).min(image.height());
+    if left >= right || top >= bottom {
+        return;
     }
+    let mut rotated = GrayImage::new(right - left, bottom - top);
+    warp_into(
+        mask,
+        Projection::translate(-(left as f32), -(top as f32)) * projection,
+        Interpolation::Bilinear,
+        Border::Constant(Luma([0])),
+        &mut rotated,
+    );
+    for (x, y, coverage) in rotated.enumerate_pixels() {
+        if coverage[0] != 0 {
+            blend_coverage(
+                image.get_pixel_mut(left + x, top + y),
+                fill,
+                f32::from(coverage[0]) / 255.0,
+            );
+        }
+    }
+}
+
+fn blend_coverage(target: &mut Rgba<u8>, mut fill: Rgba<u8>, coverage: f32) {
+    fill[3] = (f32::from(fill[3]) * coverage).round() as u8;
+    target.blend(&fill);
+}
+
+fn thick_line(image: &mut RgbaImage, from: (i32, i32), to: (i32, i32), width: u32, colour: Rgba<u8>) {
+    if from == to {
+        if let Some(pixel) = image.get_pixel_mut_checked(from.0 as u32, from.1 as u32) {
+            pixel.blend(&colour);
+        }
+        return;
+    }
+    // GD antialiases along the minor axis. Scan only in-canvas positions, since the captcha
+    // deliberately allows starts far to the right of the canvas.
+    let swap_axes = (to.0 - from.0).abs() <= (to.1 - from.1).abs();
+    let (start, end, major_size, minor_size) = if swap_axes {
+        ((from.1, from.0), (to.1, to.0), image.height(), image.width())
+    } else {
+        (from, to, image.width(), image.height())
+    };
+    let (start, end) = if start.0 <= end.0 { (start, end) } else { (end, start) };
+    let span = end.0 - start.0;
+    let slope = (end.1 - start.1) as f32 / span as f32;
+    let thickness = (width as f32 * slope.hypot(1.0)).floor() as i32;
+    for major in start.0.max(0)..=end.0.min(major_size as i32 - 1) {
+        let edge = (major - start.0) as f32 * slope + (start.1 - thickness / 2) as f32;
+        let first = edge.floor() as i32;
+        let fraction = edge - first as f32;
+        for minor in first.max(0)..=(first + thickness).min(minor_size as i32 - 1) {
+            let coverage = if minor == first {
+                1.0 - fraction
+            } else if minor == first + thickness {
+                fraction
+            } else {
+                // Adjacent antialiased strokes overlap here. Their coverages compose.
+                1.0 - fraction * (1.0 - fraction)
+            };
+            let (x, y) = if swap_axes { (minor, major) } else { (major, minor) };
+            blend_coverage(image.get_pixel_mut(x as u32, y as u32), colour, coverage);
+        }
+    }
+}
+
+/// GD's resampling averages source pixels by area, including fractional edge pixels.
+fn resize_background(source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let (sw, sh) = source.dimensions();
+    if (sw, sh) == (width, height) {
+        return source.clone();
+    }
+    RgbaImage::from_fn(width, height, |x, y| {
+        // Coordinates in units of 1/width and 1/height source pixels, so overlaps are integers.
+        let (left, right) = (x * sw, (x + 1) * sw);
+        let (top, bottom) = (y * sh, (y + 1) * sh);
+        let mut rgb = [0u64; 3];
+        let mut opacity = 0u64;
+        for sy in top / height..bottom.div_ceil(height) {
+            let dy = bottom.min((sy + 1) * height) - top.max(sy * height);
+            for sx in left / width..right.div_ceil(width) {
+                let dx = right.min((sx + 1) * width) - left.max(sx * width);
+                let pixel = source.get_pixel(sx, sy);
+                let weight = u64::from(dx) * u64::from(dy) * u64::from(pixel[3]);
+                opacity += weight;
+                for (sum, &channel) in rgb.iter_mut().zip(pixel.0.iter()) {
+                    *sum += weight * u64::from(channel);
+                }
+            }
+        }
+        if opacity == 0 {
+            return Rgba([255, 255, 255, 0]);
+        }
+        let [r, g, b] = rgb.map(|sum| ((sum + opacity / 2) / opacity) as u8);
+        let area = u64::from(sw) * u64::from(sh);
+        Rgba([r, g, b, ((opacity + area / 2) / area) as u8])
+    })
 }
 
 /// GD's contrast filter with PHP's level: Intervention passes `−level`, and GD scales each channel's
@@ -282,30 +363,49 @@ fn sharpen(image: &mut RgbaImage, level: u32) {
     let min = if level >= 10.0 { level * -0.01 } else { 0.0 };
     let max = level * -0.025;
     let center = -(4.0 * min + 4.0 * max) + 1.0;
+    let (min, max, center) = (min as f32, max as f32, center as f32);
     convolve(image, [[min, max, min], [max, center, max], [min, max, min]], 1.0);
 }
 
+fn invert(image: &mut RgbaImage) {
+    for pixel in image.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = 255 - *channel;
+        }
+    }
+}
+
+fn blur(image: &mut RgbaImage, level: u32) {
+    for _ in 0..level {
+        convolve(image, [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], 16.0);
+    }
+}
+
 /// A 3×3 convolution on the colour channels, edges clamped, as GD's `imageconvolution`.
-fn convolve(image: &mut RgbaImage, kernel: [[f64; 3]; 3], divisor: f64) {
+fn convolve(image: &mut RgbaImage, kernel: [[f32; 3]; 3], divisor: f32) {
     let source = image.clone();
     let (w, h) = (image.width() as i64, image.height() as i64);
     for y in 0..h {
         for x in 0..w {
-            let mut sum = [0.0f64; 3];
+            let mut sum = [0.0f32; 3];
             for (ky, row) in kernel.iter().enumerate() {
                 for (kx, weight) in row.iter().enumerate() {
                     let sx = (x + kx as i64 - 1).clamp(0, w - 1) as u32;
                     let sy = (y + ky as i64 - 1).clamp(0, h - 1) as u32;
                     let p = source.get_pixel(sx, sy);
                     for c in 0..3 {
-                        sum[c] += f64::from(p.0[c]) * weight;
+                        sum[c] += f32::from(p.0[c]) * weight;
                     }
                 }
             }
             let target = image.get_pixel_mut(x as u32, y as u32);
             for c in 0..3 {
-                target.0[c] = (sum[c] / divisor).round().clamp(0.0, 255.0) as u8;
+                target.0[c] = (sum[c] / divisor).clamp(0.0, 255.0) as u8;
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "render_tests.rs"]
+mod tests;
